@@ -1,0 +1,322 @@
+
+#!/usr/bin/env python3
+"""Two-meteor collision simulator with material menus and orbits around the Sun.
+ 
+x points away from the Sun, y along the direction of orbital motion. Meteor
+velocities are RELATIVE to a circular orbit at the chosen distance from the Sun.
+"""
+import tkinter as tk
+from tkinter import ttk, messagebox
+import numpy as np
+from matplotlib.figure import Figure
+from matplotlib.animation import FuncAnimation
+from matplotlib.patches import Circle
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+ 
+G = 6.674e-11          # m^3 kg^-1 s^-2
+RESTITUTION = 0.5
+GM_SUN = 1.32712e20    # m^3/s^2
+AU = 1.495979e11       # m
+BEFORE, AFTER = 90, 120
+DENSITY = {"Ice": 920, "Rocky": 3000, "Metal": 7800}   # typical, kg/m^3
+ 
+def collision_time(a, b):
+    """Solve |dp + dv*t| = r1 + r2. Returns None if they never touch."""
+    dp, dv = b["p"] - a["p"], b["v"] - a["v"]
+    A, B = dv @ dv, 2 * dp @ dv
+    C = dp @ dp - (a["r"] + b["r"])**2
+    disc = B * B - 4 * A * C
+    if A == 0 or B >= 0 or disc <= 0:
+        return None
+    root = np.sqrt(disc)
+    times = ((-B - root) / (2 * A), (-B + root) / (2 * A))
+    future = [t for t in times if np.isfinite(t) and t >= 0]
+    return min(future) if future else None
+ 
+ 
+def disruption_energy(radius_m, density):
+    """Energy per kg needed to destroy half the mass."""
+    R = radius_m * 100      # cm
+    rho = density / 1000    # g/cm^3
+    return (9e7 * R**-0.36 + 0.5 * rho * R**1.36) * 1e-4   # erg/g -> J/kg
+ 
+ 
+def collide(a, b, t):
+    pa, pb = a["p"] + a["v"] * t, b["p"] + b["v"] * t
+    separation = pb - pa
+    distance = np.linalg.norm(separation)
+    if distance == 0:
+        normal = np.array([1.0, 0.0])
+    else:
+        normal = separation / distance
+    rel = a["v"] - b["v"]
+    M = a["m"] + b["m"]
+    mu = a["m"] * b["m"] / M
+    v_com = (a["m"] * a["v"] + b["m"] * b["v"]) / M
+    v_imp = np.linalg.norm(rel)
+    v_n = rel @ normal                       # head-on part of the speed
+    v_esc = np.sqrt(2 * G * M / (a["r"] + b["r"]))
+    R = np.cbrt(a["r"]**3 + b["r"]**3)
+    density = M / (4 / 3 * np.pi * R**3)
+    Q = 0.5 * mu * v_n**2 / M
+    ratio = Q / disruption_energy(R, density)
+    point = pa + normal * a["r"]
+ 
+    if v_imp <= v_esc:
+        kind = "MERGE"
+        new = [dict(p=(a["m"] * pa + b["m"] * pb) / M, v=v_com, m=M, r=R)]
+    elif ratio < 0.5:
+        kind = "BOUNCE"
+        J = (1 + RESTITUTION) * mu * v_n * normal   # impulse
+        new = [dict(p=pa, v=a["v"] - J / a["m"], m=a["m"], r=a["r"]),
+               dict(p=pb, v=b["v"] + J / b["m"], m=b["m"], r=b["r"])]
+    else:
+        kind = "FRAGMENTATION"
+        rng = np.random.default_rng()
+        largest = max(0.05, 1 - 0.5 * ratio)        # fraction of total mass
+        n = 40
+        share = rng.uniform(0.2, 1.0, n)          # no piece outgrows the remnant
+        masses = np.r_[largest, (1 - largest) * share / share.sum()] * M
+        vel = rng.normal(size=(n + 1, 2))
+        vel /= 1 + 3 * np.sqrt(masses / M)[:, None]        # big pieces move slower
+        vel -= (masses[:, None] * vel).sum(0) / M          # conserve momentum
+        ke = 0.5 * (masses * (vel**2).sum(1)).sum()
+        vel *= np.sqrt(0.2 * 0.5 * mu * v_imp**2 / ke)     # 20% of impact energy
+        new = [dict(p=point.copy(), v=v_com + u, m=m, r=np.cbrt(m / M) * R)
+               for u, m in zip(vel, masses)]
+ 
+    info = dict(kind=kind, t=t, point=point, v_imp=v_imp, v_esc=v_esc, ratio=ratio,
+                energy=0.5 * mu * v_imp**2,
+                angle=np.degrees(np.arccos(np.clip(v_n / v_imp, -1, 1))))
+    return new, info
+ 
+ 
+def orbit(pos, vel):
+    """Orbit around the Sun from a position and velocity. Returns (xy in AU, a, e)."""
+    r = np.linalg.norm(pos)
+    if r == 0:
+        return np.zeros((1, 2)), 0.0, 1.0
+    h = pos[0] * vel[1] - pos[1] * vel[0]
+    evec = np.array([vel[1], -vel[0]]) * h / GM_SUN - pos / r
+    e = np.linalg.norm(evec)
+    energy = vel @ vel / 2 - GM_SUN / r
+    a = -GM_SUN / (2 * energy)
+    p = h * h / GM_SUN
+    w = np.arctan2(evec[1], evec[0])
+    if e < 1:
+        f = np.linspace(0, 2 * np.pi, 500)
+    else:                       # escaping: draw only the open branch
+        limit = np.arccos(-1 / e) - 0.05
+        f = np.linspace(-limit, limit, 500)
+    radius = p / (1 + e * np.cos(f))
+    xy = np.c_[np.cos(f + w), np.sin(f + w)] * radius[:, None] / AU
+    return xy, a / AU, e
+ 
+ 
+def describe(name, a, e):
+    if e >= 1:
+        return f"{name}: escapes the Sun (e = {e:.3f})"
+    return (f"{name}: a = {a:.3f} AU, e = {e:.3f}, closest {a*(1-e):.3f}, "
+            f"farthest {a*(1+e):.3f} AU, period {abs(a)**1.5:.2f} yr")
+ 
+ 
+def draw_orbits(ax, bodies, new, info, sun_au):
+    origin = np.array([sun_au * AU, 0])
+    circular = np.array([0, np.sqrt(GM_SUN / (sun_au * AU))])
+    t = info["t"] if info else 0
+    lines = []
+    for body, color, name in zip(bodies, ("tomato", "deepskyblue"), ("Before 1", "Before 2")):
+        xy, a, e = orbit(origin + body["p"] + body["v"] * t, circular + body["v"])
+        ax.plot(*xy.T, "--", color=color, lw=1.5, label=name)
+        lines.append(describe(name, a, e))
+    if info:
+        ranked = sorted(new, key=lambda b: -b["m"])
+        for i, body in enumerate(ranked):
+            xy, a, e = orbit(origin + body["p"], circular + body["v"])
+            main = i < 2
+            ax.plot(*xy.T, color=("gold", "lime")[i] if main else "gray",
+                    lw=1.8 if main else 0.6, alpha=1 if main else 0.5,
+                    label=f"After: body {i+1}" if main else None)
+            if main:
+                lines.append(describe(f"After {i+1}", a, e))
+    ax.plot(0, 0, "o", color="orange", ms=10, label="Sun")
+    ax.plot(sun_au, 0, "x", color="white", label="Collision area")
+    lim = 2.5 * sun_au
+    ax.set_xlim(-lim, lim)
+    ax.set_ylim(-lim, lim)
+    ax.set_aspect("equal")
+    ax.set_title("Orbits around the Sun")
+    ax.set_xlabel("AU")
+    ax.legend(fontsize=7, loc="upper right", facecolor="lightgray")
+    return lines
+ 
+ 
+def make_animation(fig, ax, bodies, new, info):
+    if info:
+        times = np.r_[np.linspace(0, info["t"], BEFORE, endpoint=False),
+                      np.linspace(info["t"], 2 * info["t"], AFTER)]
+    else:
+        a, b = bodies
+        dp, dv = b["p"] - a["p"], b["v"] - a["v"]
+        close = max(0, -(dp @ dv) / (dv @ dv)) if dv @ dv else 0
+        fastest = max(np.linalg.norm(a["v"]), np.linalg.norm(b["v"]))
+        end = 2 * close or (np.linalg.norm(dp) / fastest if fastest else 1)
+        times = np.linspace(0, end, BEFORE + AFTER)
+ 
+    def state(t):
+        if info and t >= info["t"]:
+            return [(f["p"] + f["v"] * (t - info["t"]), f["r"]) for f in new]
+        return [(f["p"] + f["v"] * t, f["r"]) for f in bodies]
+ 
+    points = np.array([p for t in times for p, _ in state(t)]) / 1000
+    center = (points.min(0) + points.max(0)) / 2
+    radii = [b["r"] for b in bodies] + ([b["r"] for b in new] if new else [])
+    half = max(np.ptp(points, axis=0).max() * 0.55, 3 * max(radii) / 1000)
+    ax.set_xlim(center[0] - half, center[0] + half)
+    ax.set_ylim(center[1] - half, center[1] + half)
+    ax.set_aspect("equal")
+    ax.set_title("Impact close-up")
+    ax.set_xlabel("km")
+    circles = [ax.add_patch(Circle((0, 0), 0)) for _ in range(max(2, len(new)))]
+    flash = ax.add_patch(Circle((0, 0), 0, color="yellow", visible=False))
+    label = ax.text(0.02, 0.97, "", transform=ax.transAxes, color="white", va="top")
+ 
+    def update(i):
+        t = times[i]
+        hit = info is not None and t >= info["t"]
+        current = state(t)
+        for k, c in enumerate(circles):
+            c.set_visible(k < len(current))
+            if k < len(current):
+                p, r = current[k]
+                c.center = p / 1000
+                c.radius = max(r / 1000, half / 200)
+                if hit:
+                    if info["kind"] == "MERGE":
+                        c.set_color("sandybrown")
+                    elif info["kind"] == "BOUNCE":
+                        c.set_color(("tomato", "deepskyblue")[k])
+                    else:
+                        c.set_color(("gold", "lime", "gray")[min(k, 2)])
+                else:
+                    c.set_color(("tomato", "deepskyblue")[k])
+        age = i - BEFORE
+        show = hit and info["kind"] != "MERGE" and 0 <= age < 20
+        flash.set_visible(show)
+        if show:
+            flash.center = info["point"] / 1000
+            flash.radius = half * 0.15 * (age + 1) / 20
+            flash.set_alpha(1 - age / 20)
+        label.set_text(f"t = {t:,.2f} s\n{info['kind'] if hit else 'Approaching' if info else 'Miss'}")
+        return circles + [flash, label]
+ 
+    return FuncAnimation(fig, update, frames=len(times), interval=40)
+ 
+ 
+class App:
+    def __init__(self, root):
+        root.title("Meteor Collision Simulator")
+        panel = ttk.Frame(root, padding=8)
+        panel.pack(side="left", fill="y")
+        self.v, row = {}, 0
+ 
+        def add(key, text, default, choices=None):
+            nonlocal row
+            self.v[key] = tk.StringVar(value=str(default))
+            ttk.Label(panel, text=text).grid(row=row, column=0, sticky="w")
+            if choices:
+                w = ttk.Combobox(panel, textvariable=self.v[key], values=choices,
+                                 state="readonly", width=10)
+            else:
+                w = ttk.Entry(panel, textvariable=self.v[key], width=12)
+            w.grid(row=row, column=1, pady=1)
+            row += 1
+ 
+        add("sun", "Distance from Sun (AU)", 1)
+        add("x", "Meteor 1 x (km)", 0)
+        add("y", "Meteor 1 y (km)", 0)
+        add("dist", "Separation (km)", 20)
+        add("bearing", "Direction to meteor 2 (deg)", 1)
+        for n, mat, radius, heading in ((1, "Rocky", 500, 0), (2, "Ice", 300, 180)):
+            add(f"mat{n}", f"Meteor {n} material", mat, list(DENSITY))
+            add(f"r{n}", f"Meteor {n} radius (m)", radius)
+            add(f"s{n}", f"Meteor {n} speed (km/s)", 5)
+            add(f"h{n}", f"Meteor {n} direction (deg)", heading)
+            self.v[f"m{n}"] = tk.StringVar()
+            ttk.Label(panel, textvariable=self.v[f"m{n}"]).grid(row=row, columnspan=2, sticky="w")
+            row += 1
+        for n in (1, 2):
+            for key in (f"mat{n}", f"r{n}"):
+                self.v[key].trace_add("write", lambda *_: self.show_mass())
+        self.show_mass()
+ 
+        ttk.Button(panel, text="Simulate", command=self.run).grid(row=row, columnspan=2, pady=6)
+        self.text = tk.StringVar()
+        ttk.Label(root, textvariable=self.text, justify="left", padding=4).pack(side="bottom", anchor="w")
+        self.fig = Figure(figsize=(11, 5.5))
+        self.canvas = FigureCanvasTkAgg(self.fig, master=root)
+        self.canvas.get_tk_widget().pack(side="right", fill="both", expand=True)
+        self.anim = None
+ 
+    def mass(self, n):
+        radius = float(self.v[f"r{n}"].get())
+        if not radius > 0 or not np.isfinite(radius):
+            raise ValueError("Radius must be greater than 0.")
+        try:
+            return DENSITY[self.v[f"mat{n}"].get()] * 4 / 3 * np.pi * radius**3
+        except (OverflowError, KeyError):
+            raise ValueError("The meteor radius is too large.")
+ 
+    def show_mass(self):
+        for n in (1, 2):
+            try:
+                self.v[f"m{n}"].set(f"  Mass = {self.mass(n):.3e} kg")
+            except (TypeError, ValueError, OverflowError):
+                self.v[f"m{n}"].set("  Mass = ?")
+ 
+    def read(self):
+        def num(key):
+            value = float(self.v[key].get())
+            if not np.isfinite(value):
+                raise ValueError("All inputs must be finite numbers.")
+            return value
+        if num("sun") <= 0 or num("dist") <= 0 or min(num("s1"), num("s2")) < 0:
+            raise ValueError("Distances must be positive and speeds cannot be negative.")
+        p1 = np.array([num("x"), num("y")]) * 1000
+        b = np.radians(num("bearing"))
+        positions = (p1, p1 + num("dist") * 1000 * np.array([np.cos(b), np.sin(b)]))
+        bodies = []
+        for n, p in zip((1, 2), positions):
+            h = np.radians(num(f"h{n}"))
+            bodies.append(dict(p=p, v=num(f"s{n}") * 1000 * np.array([np.cos(h), np.sin(h)]),
+                               m=self.mass(n), r=num(f"r{n}")))
+        if num("dist") * 1000 <= bodies[0]["r"] + bodies[1]["r"]:
+            raise ValueError("The meteors already overlap.")
+        return bodies, num("sun")
+ 
+    def run(self):
+        try:
+            bodies, sun = self.read()
+        except ValueError as err:
+            messagebox.showerror("Check inputs", str(err))
+            return
+        t = collision_time(*bodies)
+        new, info = collide(*bodies, t) if t is not None else (bodies, None)
+        if self.anim and self.anim.event_source:
+            self.anim.event_source.stop()
+        self.fig.clear()
+        left, right = self.fig.subplots(1, 2)
+        left.set_facecolor("black")
+        right.set_facecolor("black")
+        lines = draw_orbits(right, bodies, new, info, sun)
+        self.anim = make_animation(self.fig, left, bodies, new, info)
+        result = (f"{info['kind']} at {info['t']:,.2f} s, impact speed "
+                  f"{info['v_imp']/1000:.4f} km/s" if info else "MISS")
+        self.text.set("\n".join([result] + lines))
+        self.canvas.draw()
+ 
+ 
+if __name__ == "__main__":
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
